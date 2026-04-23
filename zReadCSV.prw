@@ -91,7 +91,7 @@ Return
 
 static function process(cFilePath,oPanProc)
     local aArea := GetArea()
-    //local cOrigFile := ""
+    local cAliasTemp	:= GetNextAlias()
     local oFile
     local aCSVData := {}
     local cLine
@@ -102,11 +102,11 @@ static function process(cFilePath,oPanProc)
     local aHeader := {}
     local nLinha := 0
     local n := 1
-    local cTipo := SE2->E2_TIPO
-    local cParcela := SE2->E2_PARCELA
-    local cFornec := SE2->E2_FORNECE
+    Local aParciais := {}
+    //local cParcela := SE2->E2_PARCELA
+    //local cFornec := SE2->E2_FORNECE
     local cPrefixo := SE2->E2_PREFIXO
-    local cLoja := SE2->E2_LOJA   
+    //local cLoja := SE2->E2_LOJA   
     local nCodMov := 0
     
 
@@ -152,18 +152,29 @@ static function process(cFilePath,oPanProc)
                         //AAdd(aCSVData, lBaixado)
                         cBaixado := "Titulo baixado"
                         AAdd(aCSVData[n], cBaixado)
-                    Else
-                        If (SE2->E2_SALDO < SE2->E2_VALOR)
-                            //"Título parcialmente baixado"
+                    
+                    elseif (SE2->E2_SALDO < SE2->E2_VALOR .And. SE2->E2_SALDO > 0)
+
                             cBaixado := "Titulo parcialmente baixado"
-                        Else
-                            //"Título não baixado"
+
+                            // Guarda os dados do título
+                            AAdd(aParciais, { ;
+                                SE2->E2_PREFIXO, ;
+                                SE2->E2_NUM, ;
+                                SE2->E2_PARCELA, ;
+                                SE2->E2_FORNECE, ;
+                                SE2->E2_LOJA, ;
+                                SE2->E2_SALDO ;
+                            })
+
+                    Else
                             cBaixado := "Titulo nao baixado"
-                        EndIf
+                       
+                    EndIf
 
                         // Acrescenta a coluna lBaixado em cada linha do CSV
                         AAdd(aCSVData[n], cBaixado)
-                    EndIf
+                    
                 EndIf
             Else
                 //"Título não encontrado "
@@ -175,7 +186,7 @@ static function process(cFilePath,oPanProc)
         //return aCSVData
         AAdd(aHeader, "Baixado")
         addHeader(aHeader,aCSVData)
-        ShowCSVGrid(aCSVData, oPanHeader, oPanProc, oPanGrid,oPanSch)
+        ShowCSVGrid(aCSVData, oPanHeader, oPanProc, oPanGrid,oPanSch, @cAliasTemp)
     else
         MsgStop("Arquivo não selecionado.", "Selecione um arquivo CSV")
         return
@@ -183,19 +194,26 @@ static function process(cFilePath,oPanProc)
     //AAdd(aHeader, "Baixado")
     //addHeader(aHeader,aCSVData)
     //ShowCSVGrid(aCSVData, oDlg)
+
+    If ! Empty(aParciais)
+        If BaixaAutoPag(aCSVData, aParciais, cAliasTemp)
+            MsgInfo("Baixas parciais realizadas com sucesso.")
+        Else
+            MsgStop("Erro ao realizar baixas parciais.")
+        EndIf
+    EndIf
+
 return
 
-Static Function ShowCSVGrid(aCSVData,oPanHeader, oPanProc, oPanGrid,oPanSch)
-    //Local aCSVData := readCSV()
+Static Function ShowCSVGrid(aCSVData,oPanHeader, oPanProc, oPanGrid,oPanSch, cAliasTemp)
     Local n
     Local aCols := {}
-    //Local cTitulo := "Visualização de Dados CSV"
     Local aFields := {}
     Local aTam := {}
-    Local cAliasTemp	:= GetNextAlias()
-    Local oTempTable	:= FwTemporaryTable():New(cAliasTemp)
     
-    //Private oDlg
+    
+    private oTempTable	:= FwTemporaryTable():New(cAliasTemp)
+
     
     If Empty(aCSVData)
         MsgStop("Nenhum dado encontrado no CSV.", "Aviso")
@@ -304,3 +322,104 @@ Static Function tam(cCSVData)
 
     aResults := {aCampos[nIdx],cStruct, aTam[1], aTam[2]}
 Return aResults
+
+Static Function BaixaAutoPag(aCSVData, aParciais, cAliasTemp)
+    Local aItens     := {}
+    Local lOk        := .T.
+    Local n          := 0
+    Local nIdxCSV    := 0
+    Local aErros     := {}
+    Local cMsgErro   := ""
+    Local aBankData  := GetDefaultBank()
+    
+    Private lMsErroAuto := .F.
+    Private lAutoErrNoFile := .T.
+
+    For n := 1 To Len(aParciais)
+        lMsErroAuto := .F.
+        aItens := {}
+
+        DbSelectArea("SE2")
+        DbSetOrder(1) 
+        // Busca o título para garantir o posicionamento
+        If SE2->(DbSeek(xFilial("SE2") + aParciais[n][1] + aParciais[n][2] + aParciais[n][3]))
+            
+            aItens := {;
+                {"E2_PREFIXO", SE2->E2_PREFIXO, Nil},;
+                {"E2_NUM",     SE2->E2_NUM,     Nil},;
+                {"E2_PARCELA", SE2->E2_PARCELA, Nil},;
+                {"E2_FORNECE", SE2->E2_FORNECE, Nil},;
+                {"E2_LOJA",    SE2->E2_LOJA,    Nil},;
+                {"AUTVALOR",   aParciais[n][6], Nil},; // Valor do Saldo (Baixa Total do Restante)
+                {"AUTDATA",    dDataBase,       Nil},;
+                {"AUTBANCO",   aBankData[1],    Nil},; 
+                {"AUTAGENCIA", aBankData[2],    Nil},; 
+                {"AUTCONTA",   aBankData[3],    Nil};
+            }
+
+            MSExecAuto({|x,y| FINA070(x,y)}, aItens, 3)
+
+            If !lMsErroAuto
+                // --- SUCESSO: ATUALIZA O STATUS PARA O USUÁRIO ---
+                
+                // 1. Atualiza no Array de Memória (aCSVData)
+                // Procuramos o índice da linha que tem esse número de título
+                nIdxCSV := aScan(aCSVData, {|x| x[2] == aParciais[n][2]})
+                If nIdxCSV > 0
+                    aCSVData[nIdxCSV][7] := "Titulo Baixado"
+                EndIf
+
+                // 2. Atualiza na Tabela Temporária (O que o Browse exibe)
+                If (cAliasTemp)->(DbSeek(aParciais[n][2])) // Chave do índice da sua TempTable
+                    RecLock(cAliasTemp, .F.)
+                        (cAliasTemp)->BAIXADO := "Titulo Baixado"
+                    (cAliasTemp)->(MsUnlock())
+                EndIf
+
+            Else
+                cMsgErro := GetAutoGRLog()
+                AAdd(aErros, "Título: " + aParciais[n][2] + " - Erro: " + cMsgErro)
+                lOk := .F.
+            EndIf
+        EndIf
+    Next
+
+    // Refresh no Browse para refletir as mudanças
+    If Type("oBrowse") == "O"
+        oBrowse:Refresh()
+    EndIf
+
+    If !Empty(aErros)
+        ExibirLog(aErros)
+    EndIf
+
+Return lOk
+
+// Função auxiliar para exibir erros de forma elegante
+Static Function ExibirLog(aErros)
+    Local cLog := "Relatório de Erros no Processamento:" + CRLF + Replicate("-", 50) + CRLF
+    Local n    := 0
+    
+    For n := 1 To Len(aErros)
+        cLog += aErros[n] + CRLF
+    Next
+    
+    // MemoRead/MemoWrite são úteis aqui, mas o FWShowHelp é mais moderno
+    MsgStop(cLog, "Atenção: Algumas baixas falharam")
+Return
+
+Static Function GetDefaultBank()
+    Local aDados := {"", "", ""} // Banco, Agência, Conta
+    
+    DbSelectArea("SA6")
+    SA6->(DbSetOrder(1)) // Codigo
+    
+    // Podemos buscar um banco padrão definido em um parâmetro MV_BANCO
+    Local cBancoPadrao := GetMV("MV_BANCO", .F., "001") 
+
+    If SA6->(DbSeek(xFilial("SA6") + cBancoPadrao))
+        aDados[1] := SA6->A6_COD     // Código do Banco
+        aDados[2] := SA6->A6_AGENCIA // Agência
+        aDados[3] := SA6->A6_NUMCON  // Número da Conta
+    EndIf
+Return aDados
